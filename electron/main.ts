@@ -169,6 +169,33 @@ app.on('activate', () => {
   }
 })
 
+/**
+ * A file (or part of it) as a response body. Handing Response the Node stream directly crashes the
+ * app when the player drops the request (next video, seek) just as the file finishes: the wrapper
+ * it creates then closes a stream that is already closed, outside any try/catch.
+ */
+function fileBody(filePath: string, range?: { start: number; end: number }) {
+  const file = fs.createReadStream(filePath, range)
+  const chunks = file[Symbol.asyncIterator]()
+  let cancelled = false
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await chunks.next()
+        if (cancelled) return
+        if (done) controller.close()
+        else controller.enqueue(new Uint8Array(value))
+      } catch (error) {
+        if (!cancelled) controller.error(error)
+      }
+    },
+    cancel() {
+      cancelled = true
+      file.destroy()
+    },
+  })
+}
+
 app.whenReady().then(async () => {
   writeLog('INFO', 'App ready, starting initialization...')
   // Decrypted secure-folder videos and their subtitles from runs that didn't quit cleanly.
@@ -212,9 +239,7 @@ app.whenReady().then(async () => {
           }
           const chunksize = (end - start) + 1
 
-          const stream = fs.createReadStream(filePath, { start, end })
-
-          return new Response(stream as any, {
+          return new Response(fileBody(filePath, { start, end }), {
             status: 206,
             headers: {
               'Content-Range': `bytes ${start}-${end}/${fileSize}`,
@@ -224,8 +249,7 @@ app.whenReady().then(async () => {
             }
           })
         } else {
-          const stream = fs.createReadStream(filePath)
-          return new Response(stream as any, {
+          return new Response(fileBody(filePath), {
             status: 200,
             headers: {
               'Content-Length': fileSize.toString(),

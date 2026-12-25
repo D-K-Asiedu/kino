@@ -218,6 +218,8 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
     const [isPlaying, setIsPlaying] = useState(true)
     const [currentTime, setCurrentTime] = useState(0)
     const [duration, setDuration] = useState(0)
+    const durationRef = useRef(0)
+    durationRef.current = duration
     const [volume, setVolume] = useState(1)
     const [isMuted, setIsMuted] = useState(false)
     const [isFullscreen, setIsFullscreen] = useState(false)
@@ -499,6 +501,9 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         streamStartPendingRef.current = false
         streamOffsetRef.current = 0
         pendingStartTimeRef.current = 0
+        // The element reports paused until this has loaded; switching to the preferred audio track
+        // before then restarts the stream and needs to know whether it should be playing.
+        pendingPlayIntentRef.current = play
         setPlaybackInfo(info)
         if (info.duration > 0) setDuration(info.duration)
         setAutoPlayEnabled(play)
@@ -659,6 +664,9 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         let cancelled = false
         playbackSessionRef.current++
         fallbackPendingRef.current = false
+        // A seek still being resolved belongs to the previous movie; don't let it load that one again.
+        streamRequestRef.current++
+        streamStartPendingRef.current = false
 
         const init = async () => {
             if (hlsRef.current || isProgressiveRef.current) {
@@ -666,6 +674,15 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
                 void window.ipcRenderer.invoke('media:stop-streams').catch(() => undefined)
             }
             destroyHls()
+            // Removing src alone leaves the previous movie loaded and playing until the next one is
+            // ready, and its position would be taken for the new movie's. load() empties the element.
+            const video = videoRef.current
+            if (video) {
+                video.removeAttribute('src')
+                video.load()
+            }
+            isProgressiveRef.current = false
+            streamOffsetRef.current = 0
             setPlaybackError(null)
             setPlaybackInfo(null)
             setVideoSrc(undefined)
@@ -772,18 +789,20 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         return () => clearInterval(interval)
     }, [isPlaying, movie.id, duration, disableProgress, getAbsoluteTime])
 
-    // Save on unmount
+    // Save the outgoing movie's position when switching to another one. This must only run on a switch:
+    // the duration is read from a ref, since re-running when it resets would save the previous
+    // movie's position under the new movie's id.
     useEffect(() => {
         return () => {
             if (disableProgress) return
             if (videoRef.current) {
                 const time = getAbsoluteTime()
                 if (time > 5) {
-                    window.ipcRenderer.invoke('db:update-playback-progress', movie.id, time, duration)
+                    window.ipcRenderer.invoke('db:update-playback-progress', movie.id, time, durationRef.current)
                 }
             }
         }
-    }, [movie.id, duration, disableProgress, getAbsoluteTime])
+    }, [movie.id, disableProgress, getAbsoluteTime])
 
     // Show up next overlay when video is 90% complete
     useEffect(() => {
@@ -967,10 +986,15 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         // Converted streams fire loadedmetadata on every seek restart; load track lists once per movie.
         if (tracksLoadedForMovieRef.current === movie.id) return
         tracksLoadedForMovieRef.current = movie.id
+        // Applying a preferred track can restart the stream, so results that arrive after switching
+        // to another movie must be dropped or they would bring this one back.
+        const session = playbackSessionRef.current
+        const isCurrent = () => session === playbackSessionRef.current
 
         try {
             // Fetch metadata from backend
             const metadata = await window.ipcRenderer.invoke('media:get-metadata', movie.file_path)
+            if (!isCurrent()) return
             const storedAudioLang = getStoredValue(STORAGE_KEYS.audio)
             const storedSubtitleLang = getStoredValue(STORAGE_KEYS.subtitle)
 
@@ -993,7 +1017,7 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
                         (track.language && track.language === storedAudioLang) || (track.label && track.label === storedAudioLang)
                     )
                     if (index >= 0) {
-                        setTimeout(() => toggleAudioTrack(index, tracks), 0)
+                        setTimeout(() => { if (isCurrent()) toggleAudioTrack(index, tracks) }, 0)
                     }
                 }
             }
@@ -1019,7 +1043,7 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
                     let subtitleIndex = tracks.findIndex((track: { language: string; label: string; isForced: boolean }) => !track.isForced && matches(track))
                     if (subtitleIndex < 0) subtitleIndex = tracks.findIndex(matches)
                     if (subtitleIndex >= 0) {
-                        setTimeout(() => toggleSubtitleTrack(subtitleIndex, tracks), 100)
+                        setTimeout(() => { if (isCurrent()) void toggleSubtitleTrack(subtitleIndex, tracks) }, 100)
                     }
                 }
             }
