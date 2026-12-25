@@ -1,11 +1,9 @@
-import { spawn } from 'child_process'
 import fs from 'fs'
 import path from 'path'
 import ffmpeg from 'fluent-ffmpeg'
-import ffprobeStatic from 'ffprobe-static'
 import { EncoderProfile, LIBPLACEBO_TONEMAP, ZSCALE_TONEMAP, encoderArgs, encoderDeviceArgs, encoderPixelFormat, isHardwareEncoder } from './encoders'
 
-// Probing and ffmpeg arguments shared by the progressive stream (streaming.ts) and HLS (hls.ts).
+// Probing and ffmpeg arguments shared by the continuous stream (streaming.ts) and HLS (hls.ts).
 
 // Chromium (and therefore Electron) can only decode a limited set of codecs. The baseline below is
 // decodable everywhere. What else works depends on the platform and GPU (HEVC on macOS and many
@@ -25,8 +23,6 @@ const INTERLACED_FIELD_ORDERS = new Set(['tt', 'bb', 'tb', 'bt'])
 // Software encoding can't keep 4K in real time, so CPU-encoded streams are capped at 1080p.
 const SOFTWARE_MAX_HEIGHT = 1080
 
-const ffprobePath = ffprobeStatic.path.replace('app.asar', 'app.asar.unpacked')
-
 // Printed when the GPU can't decode a codec and ffmpeg falls back to software decoding; not a failure.
 export const HWACCEL_FALLBACK_MESSAGES = /No support for codec|Failed setup for format vaapi|hwaccel initialisation returned error/
 
@@ -40,7 +36,7 @@ export interface PlaybackInfo {
     copyVideo: boolean
     /**
      * Whether the conversion is served as HLS (seekable, with converted segments kept for the session).
-     * Copied video can only be cut at the source's keyframes, so it uses the progressive stream instead.
+     * Copied video can only be cut at the source's keyframes, so it uses the continuous stream instead.
      */
     hls: boolean
     reason: string | null
@@ -48,8 +44,6 @@ export interface PlaybackInfo {
 
 export interface MediaDetails {
     info: PlaybackInfo
-    /** Container start time in seconds; packet timestamps are offset by this. */
-    startTime: number
     isHdr: boolean
     /** Source video has more than 8 bits per channel. */
     isHighBitDepth: boolean
@@ -59,8 +53,6 @@ export interface MediaDetails {
     videoStreamIndex: number | null
     /** Source is interlaced (DVD, broadcast TV) and is deinterlaced when re-encoded. */
     interlaced: boolean
-    /** Reordered frames; ffmpeg adjusts -ss for these (see streaming.ts buildArgs). */
-    videoHasBFrames: boolean
 }
 
 /** Codecs beyond the baseline that the player can decode on this machine (see src/lib/decoderSupport.ts). */
@@ -193,14 +185,12 @@ export async function getMediaDetails(filePath: string): Promise<MediaDetails> {
     const { info, video } = decidePlayback(filePath, data)
     return {
         info,
-        startTime: Number(data.format?.start_time) || 0,
         isHdr: HDR_TRANSFERS.has(String(video?.color_transfer ?? '')),
         isHighBitDepth: HIGH_BIT_DEPTH_PIX_FMT.test(String(video?.pix_fmt ?? '')),
         height: Number(video?.height) || 0,
         videoCodec: video?.codec_name ?? null,
         videoStreamIndex: video ? video.index : null,
         interlaced: INTERLACED_FIELD_ORDERS.has(String(video?.field_order ?? '')),
-        videoHasBFrames: Number(video?.has_b_frames) > 0,
     }
 }
 
@@ -228,62 +218,6 @@ export async function forceConversion(filePath: string): Promise<PlaybackInfo | 
 
 export async function getPlaybackInfo(filePath: string): Promise<PlaybackInfo> {
     return (await getMediaDetails(filePath)).info
-}
-
-// Keyframes already looked up, per file, so seeking around the same place again costs nothing.
-const KEYFRAME_CACHE_FILES = 4
-const keyframeCache = new Map<string, Map<number, number | null>>()
-
-/** Timestamp (absolute, seconds) of the last video keyframe at or before `target`, or null. */
-function findKeyframeBefore(filePath: string, streamIndex: number | null, target: number): Promise<number | null> {
-    return new Promise((resolve) => {
-        // Packet flags are enough to spot keyframes, so nothing needs decoding.
-        const proc = spawn(ffprobePath, [
-            '-v', 'error', '-select_streams', streamIndex !== null ? String(streamIndex) : 'v:0',
-            '-show_entries', 'packet=pts_time,flags', '-of', 'csv=p=0',
-            '-read_intervals', `${Math.max(0, target - 30)}%${target + 0.1}`,
-            filePath,
-        ], { stdio: ['ignore', 'pipe', 'ignore'] })
-        let output = ''
-        proc.stdout.on('data', (chunk) => { output += chunk })
-        proc.on('error', () => resolve(null))
-        proc.on('close', () => {
-            let best: number | null = null
-            for (const line of output.split('\n')) {
-                const [pts, flags] = line.split(',')
-                const time = Number(pts)
-                if (!flags?.startsWith('K') || !Number.isFinite(time) || time > target + 0.001) continue
-                if (best === null || time > best) best = time
-            }
-            resolve(best)
-        })
-    })
-}
-
-/**
- * Where a progressive stream requested at `start` really begins. Copied video can only start on a
- * keyframe, and ffmpeg starts the stream there, so the player must use this as its time offset.
- */
-export async function resolveStreamStart(filePath: string, start: number): Promise<number> {
-    const requested = Math.max(0, start)
-    const { info, startTime, videoStreamIndex } = await getMediaDetails(filePath)
-    // Applies whenever the video is copied, including a directly playable file that is being
-    // converted for the sake of an audio track the player can't decode.
-    if (!info.copyVideo || requested === 0) return requested
-
-    let known = keyframeCache.get(filePath)
-    if (!known) {
-        known = new Map()
-        keyframeCache.set(filePath, known)
-        while (keyframeCache.size > KEYFRAME_CACHE_FILES) keyframeCache.delete(keyframeCache.keys().next().value as string)
-    }
-    const key = Math.round(requested * 1000)
-    let keyframe = known.get(key)
-    if (keyframe === undefined) {
-        keyframe = await findKeyframeBefore(filePath, videoStreamIndex, startTime + requested)
-        known.set(key, keyframe)
-    }
-    return keyframe === null ? requested : Math.max(0, keyframe - startTime)
 }
 
 // Remember which encoder worked per file, so later streams skip setups already known to fail on it.

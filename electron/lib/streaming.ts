@@ -5,9 +5,11 @@ import { AUDIO_ARGS, HWACCEL_FALLBACK_MESSAGES, MediaDetails, buildVideoArgs, ge
 import { handleHlsRequest, removeHlsFiles, stopHlsSessions } from './hls'
 import { handleFontRequest, removePrivateSubtitles } from './subtitles'
 
-// Progressive conversion: ffmpeg writes one fragmented MP4 to stdout, which is streamed to the
+// Continuous conversion: ffmpeg writes one fragmented MP4 to stdout, which is streamed to the
 // player. Used when the video stream is copied (only audio/container need converting), since copied
 // video can't be cut into the fixed segments HLS needs. Re-encoded video goes through hls.ts.
+// Timestamps in the stream are movie times wherever it starts, which is what lets the player
+// (src/lib/convertedStream.ts) seek to an exact position: it asks for a stream from just before it.
 
 // ffmpeg reports these when the player drops a stream mid-write (seek, close); they're not failures.
 const EXPECTED_DISCONNECT_ERRORS = /Connection reset by peer|Broken pipe|Error muxing a packet|Error submitting a packet/
@@ -17,7 +19,7 @@ const activeProcesses = new Set<ChildProcess>()
 // Bumped whenever streams are stopped, so a stream still being set up knows it was superseded.
 let streamGeneration = 0
 
-function stopProgressiveStreams() {
+function stopContinuousStreams() {
     streamGeneration++
     for (const proc of activeProcesses) {
         proc.stdout?.destroy()
@@ -27,13 +29,13 @@ function stopProgressiveStreams() {
 }
 
 export function stopAllStreams() {
-    stopProgressiveStreams()
+    stopContinuousStreams()
     void stopHlsSessions()
 }
 
 /** Stop all conversions and remove their temp files; resolves once that is done (for quitting). */
 export async function shutdownStreams() {
-    stopProgressiveStreams()
+    stopContinuousStreams()
     await Promise.all([removeHlsFiles(), removePrivateSubtitles()])
 }
 
@@ -50,6 +52,10 @@ interface StreamRequest {
     audioStreamIndex: number | null
 }
 
+// frag_discont writes the real timestamps instead of counting from 0. The header has to wait for the
+// first fragment (delay_moov), otherwise video with B-frames is written a few frames late.
+const MOV_FLAGS = 'delay_moov+default_base_moof+frag_discont'
+
 function buildArgs(profile: EncoderProfile, media: MediaDetails, { filePath, start, audioStreamIndex }: StreamRequest) {
     const video = media.info.copyVideo
         // Copied streams can only be cut at the source's keyframes, so fragment by duration instead.
@@ -59,27 +65,26 @@ function buildArgs(profile: EncoderProfile, media: MediaDetails, { filePath, sta
                 '-c:v', 'copy',
                 // ffmpeg tags copied HEVC as hev1 in MP4; hvc1 is the tag decoders are guaranteed to accept.
                 ...(media.videoCodec === 'hevc' ? ['-tag:v', 'hvc1'] : []),
-                '-movflags', 'empty_moov+default_base_moof', '-frag_duration', '2000000',
+                '-movflags', MOV_FLAGS, '-frag_duration', '1000000',
             ],
         }
         : (() => {
             const args = buildVideoArgs(profile, media)
-            return { input: args.input, output: [...args.output, '-movflags', 'frag_keyframe+empty_moov+default_base_moof'] }
+            return { input: args.input, output: [...args.output, '-movflags', `frag_keyframe+${MOV_FLAGS}`] }
         })()
-    // Copied video starts at the keyframe at or before -ss. `start` is normally that keyframe
-    // already (see resolveStreamStart); nudge past it so rounding can't land on the previous one.
-    // ffmpeg also moves the seek 3/23s earlier for streams with B-frames, so nudge past that too.
-    const nudge = 0.01 + (media.videoHasBFrames ? 3 / 23 : 0)
-    const seek = Math.max(0, start) + (media.info.copyVideo && start > 0 ? nudge : 0)
     return [
         '-hide_banner', '-nostdin', '-v', 'error',
         ...video.input,
-        '-ss', seek.toFixed(3),
+        // Keep the source's timestamps, counted from the start of the movie.
+        '-copyts', '-start_at_zero',
+        // Copied video starts at the keyframe at or before this; converted audio starts exactly here.
+        '-ss', Math.max(0, start).toFixed(3),
         '-i', filePath,
         ...streamMapArgs(media, audioStreamIndex),
         '-sn', '-dn',
         ...video.output,
         ...AUDIO_ARGS,
+        '-avoid_negative_ts', 'make_non_negative',
         '-f', 'mp4', 'pipe:1',
     ]
 }
@@ -178,6 +183,8 @@ export async function createTranscodeResponse(request: StreamRequest): Promise<R
         return new Response(Readable.toWeb(stream.proc.stdout!) as ReadableStream, {
             status: 200,
             headers: {
+                // The player fetches this from the app's origin
+                'Access-Control-Allow-Origin': '*',
                 'Content-Type': 'video/mp4',
                 'Cache-Control': 'no-store',
             },

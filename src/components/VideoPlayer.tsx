@@ -4,6 +4,7 @@ import {
     History, RotateCcw, Settings, Check, Keyboard, PictureInPicture2, Type, X, Loader2, Timer, Minus, Plus
 } from 'lucide-react'
 import { useEffect, useRef, useState, useCallback } from 'react'
+import { flushSync } from 'react-dom'
 import Hls from 'hls.js/light'
 import { PgsRenderer } from 'libpgs'
 import JASSUB from 'jassub'
@@ -11,6 +12,7 @@ import JASSUB from 'jassub'
 import type { PgsRendererMode } from 'libpgs/dist/pgsRendererMode'
 import { Movie, VideoElementWithTracks, AudioTrack } from '../types'
 import { episodeSubtitle } from '../lib/episodes'
+import { ConvertedStream } from '../lib/convertedStream'
 
 interface VideoPlayerProps {
     movie: Movie
@@ -80,7 +82,7 @@ interface PlaybackInfo {
     mode: 'direct' | 'transcode'
     duration: number
     copyVideo: boolean
-    /** Converted as HLS (see electron/lib/hls.ts) rather than as one progressive stream. */
+    /** Converted as HLS (see electron/lib/hls.ts) rather than as one continuous stream. */
     hls: boolean
     reason: string | null
 }
@@ -189,17 +191,13 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
     const effectiveVolumeRef = useRef(1)
     // Only the first movie honours startMode; next/previous episodes use the normal prompt.
     const startModeRef = useRef(startMode)
-    // Progressive converted streams (see electron/lib/streaming.ts) restart at the seek position, so
-    // the element's currentTime is relative to streamOffsetRef. Direct and HLS playback use offset 0.
-    const isProgressiveRef = useRef(false)
     // Set while a converted video plays through hls.js; it owns the element's source.
     const hlsRef = useRef<Hls | null>(null)
-    const streamOffsetRef = useRef(0)
+    // Set while a converted video plays as one continuous stream (src/lib/convertedStream.ts); same.
+    const streamRef = useRef<ConvertedStream | null>(null)
     const audioStreamIndexRef = useRef<number | null>(null)
-    // Incremented per converted-stream start, so a slow start that was superseded is dropped.
-    const streamRequestRef = useRef(0)
-    // True while a new converted stream's start is being resolved; the old stream's time updates are stale.
-    const streamStartPendingRef = useRef(false)
+    // The current render's error handler, for a stream that outlives the render it started in.
+    const handleStreamErrorRef = useRef<(error: unknown) => void>(() => undefined)
     const activeSubtitleRef = useRef<ActiveSubtitle | null>(null)
     /** Bumped on every subtitle change, so a slow extraction can't override a newer choice. */
     const subtitleRequestRef = useRef(0)
@@ -237,8 +235,8 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
     const [loadingSubtitleIndex, setLoadingSubtitleIndex] = useState<number | null>(null)
     const [playbackInfo, setPlaybackInfo] = useState<PlaybackInfo | null>(null)
     const [videoSrc, setVideoSrc] = useState<string | undefined>(undefined)
-    // hls.js sets the element's source itself, so videoSrc stays empty during HLS playback.
-    const [isHlsAttached, setIsHlsAttached] = useState(false)
+    // Converted playback sets the element's source itself, so videoSrc stays empty meanwhile.
+    const [isStreamAttached, setIsStreamAttached] = useState(false)
     const [autoPlayEnabled, setAutoPlayEnabled] = useState(true)
     const [playbackError, setPlaybackError] = useState<string | null>(null)
 
@@ -294,11 +292,9 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         setIsBuffering(false)
     }, [clearBufferingTimeout])
 
-    /** Position in the movie (seconds), accounting for converted streams that start mid-file. */
+    /** Position in the movie (seconds). */
     const getAbsoluteTime = useCallback(() => {
-        const video = videoRef.current
-        if (!video) return 0
-        return (isProgressiveRef.current ? streamOffsetRef.current : 0) + video.currentTime
+        return videoRef.current?.currentTime ?? 0
     }, [])
 
     const buildStreamUrl = useCallback((start: number, audioStreamIndex: number | null) => {
@@ -320,9 +316,8 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         releaseSubtitleRendering()
         if (!subtitle) return
 
-        // Subtitle time = the element's time + this. Converted streams start mid-file (their clock
-        // starts at 0 there), and a delay set by the viewer moves the subtitles later.
-        const offset = (isProgressiveRef.current ? streamOffsetRef.current : 0) - subtitleDelayRef.current
+        // Subtitle time = the element's time + this; a delay set by the viewer moves the subtitles later.
+        const offset = -subtitleDelayRef.current
         if (subtitle.ass) {
             try {
                 const renderer = new JASSUB({
@@ -392,7 +387,7 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         const rounded = Math.round(delay * 10) / 10
         subtitleDelayRef.current = rounded
         setSubtitleDelay(rounded)
-        const offset = (isProgressiveRef.current ? streamOffsetRef.current : 0) - rounded
+        const offset = -rounded
         // The image and styled renderers take a new offset as they run; text cues are rebuilt.
         if (assRendererRef.current) assRendererRef.current.timeOffset = offset
         else if (pgsRendererRef.current) pgsRendererRef.current.timeOffset = offset
@@ -404,51 +399,39 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         return pendingPlayIntentRef.current ?? !(videoRef.current?.paused ?? true)
     }, [])
 
-    /** Where a converted stream asked to start at `time` really begins (copied video starts on a keyframe). */
-    const resolveStreamStart = useCallback(async (time: number) => {
-        try {
-            const start = Number(await window.ipcRenderer.invoke('media:resolve-stream-start', movie.file_path, time))
-            return Number.isFinite(start) ? start : time
-        } catch (err) {
-            console.error('Failed to resolve stream start:', err)
-            return time
-        }
-    }, [movie.file_path])
+    const destroyStreams = useCallback(() => {
+        hlsRef.current?.destroy()
+        hlsRef.current = null
+        streamRef.current?.destroy()
+        streamRef.current = null
+        setIsStreamAttached(false)
+    }, [])
 
-    /** Converted playback: start a new stream at `time` (seconds into the movie). */
-    const startStreamAt = useCallback(async (time: number, play: boolean) => {
-        const request = ++streamRequestRef.current
-        const requested = Math.max(0, time)
-        streamStartPendingRef.current = true
+    /** Continuous converted playback: (re)load the movie, starting at `time` (seconds). */
+    const startStreamAt = useCallback((time: number, play: boolean, streamDuration: number) => {
+        const video = videoRef.current
+        if (!video) return
+        destroyStreams()
         pendingPlayIntentRef.current = play
         setAutoPlayEnabled(play)
         setPlaybackError(null)
-        lastUiTimeRef.current = requested
-        setCurrentTime(requested)
 
-        const start = await resolveStreamStart(requested)
-        // A later seek superseded this one while the start was being resolved.
-        if (request !== streamRequestRef.current) return
-
-        streamStartPendingRef.current = false
-        streamOffsetRef.current = start
-        setVideoSrc(buildStreamUrl(start, audioStreamIndexRef.current))
-        lastUiTimeRef.current = start
-        setCurrentTime(start)
-        if (activeSubtitleRef.current) attachActiveSubtitle()
-    }, [attachActiveSubtitle, buildStreamUrl, resolveStreamStart])
-
-    const destroyHls = useCallback(() => {
-        hlsRef.current?.destroy()
-        hlsRef.current = null
-        setIsHlsAttached(false)
-    }, [])
+        streamRef.current = new ConvertedStream(video, {
+            urlFor: start => buildStreamUrl(start, audioStreamIndexRef.current),
+            startAt: time,
+            duration: streamDuration,
+            onError: error => handleStreamErrorRef.current(error),
+        })
+        setIsStreamAttached(true)
+        lastUiTimeRef.current = time
+        setCurrentTime(time)
+    }, [buildStreamUrl, destroyStreams])
 
     /** HLS playback: (re)load the converted movie, starting at `time` (seconds). */
     const startHlsAt = useCallback((time: number, play: boolean) => {
         const video = videoRef.current
         if (!video) return
-        destroyHls()
+        destroyStreams()
         pendingPlayIntentRef.current = play
         setAutoPlayEnabled(play)
         setPlaybackError(null)
@@ -488,18 +471,14 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         hls.loadSource(`kino-stream://hls/index.m3u8?${params.toString()}`)
         hls.attachMedia(video)
         hlsRef.current = hls
-        setIsHlsAttached(true)
+        setIsStreamAttached(true)
         lastUiTimeRef.current = time
         setCurrentTime(time)
-    }, [destroyHls, hideBufferingIndicator, movie.file_path])
+    }, [destroyStreams, hideBufferingIndicator, movie.file_path])
 
     /** Load `info`'s playback mode at `startAt` seconds; `play` false leaves it paused (resume prompt). */
-    const beginPlayback = useCallback(async (info: PlaybackInfo, startAt: number, play: boolean, isCurrent: () => boolean) => {
+    const beginPlayback = useCallback((info: PlaybackInfo, startAt: number, play: boolean) => {
         const useHls = info.mode === 'transcode' && info.hls && Hls.isSupported()
-        isProgressiveRef.current = info.mode === 'transcode' && !useHls
-        streamRequestRef.current++
-        streamStartPendingRef.current = false
-        streamOffsetRef.current = 0
         pendingStartTimeRef.current = 0
         // The element reports paused until this has loaded; switching to the preferred audio track
         // before then restarts the stream and needs to know whether it should be playing.
@@ -513,23 +492,18 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         if (useHls) {
             startHlsAt(startAt, play)
         } else if (info.mode === 'transcode') {
-            const streamStart = startAt > 0 ? await resolveStreamStart(startAt) : 0
-            if (!isCurrent()) return
-            streamOffsetRef.current = streamStart
-            lastUiTimeRef.current = streamStart
-            setCurrentTime(streamStart)
-            setVideoSrc(buildStreamUrl(streamStart, audioStreamIndexRef.current))
+            startStreamAt(startAt, play, info.duration)
         } else {
             pendingStartTimeRef.current = startAt
             setVideoSrc(`media://${encodeURIComponent(movie.file_path)}`)
         }
-    }, [buildStreamUrl, movie.file_path, resolveStreamStart, startHlsAt])
+    }, [movie.file_path, startHlsAt, startStreamAt])
 
     /** Restart a converted video at `time`, e.g. with a different audio track. */
     const restartConversionAt = useCallback((time: number, play: boolean) => {
         if (hlsRef.current) startHlsAt(time, play)
-        else void startStreamAt(time, play)
-    }, [startHlsAt, startStreamAt])
+        else startStreamAt(time, play, playbackInfo?.duration ?? 0)
+    }, [playbackInfo?.duration, startHlsAt, startStreamAt])
 
     const performSeek = useCallback((time: number) => {
         const video = videoRef.current
@@ -541,30 +515,6 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         // Treat user seeks as expected stalls; don't flash the spinner immediately.
         suppressBufferingUntilRef.current = Date.now() + 400
         hideBufferingIndicator()
-
-        if (isProgressiveRef.current) {
-            // A converted stream can only seek within what has already arrived; anything else
-            // restarts the conversion at the target position.
-            const relative = clampedTime - streamOffsetRef.current
-            const { buffered } = video
-            let isBuffered = false
-            for (let i = 0; i < buffered.length; i++) {
-                if (relative >= buffered.start(i) - 0.5 && relative <= buffered.end(i)) {
-                    isBuffered = true
-                    break
-                }
-            }
-            if (isBuffered) {
-                video.currentTime = Math.max(0, relative)
-                pendingSeekTimeRef.current = clampedTime
-                lastUiTimeRef.current = clampedTime
-                setCurrentTime(clampedTime)
-            } else {
-                pendingSeekTimeRef.current = clampedTime
-                void startStreamAt(clampedTime, isPlaybackIntended())
-            }
-            return
-        }
 
         try {
             if (typeof seekableVideo.fastSeek === 'function') {
@@ -579,7 +529,7 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         pendingSeekTimeRef.current = clampedTime
         lastUiTimeRef.current = clampedTime
         setCurrentTime(clampedTime)
-    }, [duration, hideBufferingIndicator, startStreamAt, isPlaybackIntended])
+    }, [duration, hideBufferingIndicator])
 
     // Initialize volume from localStorage
     useEffect(() => {
@@ -664,16 +614,13 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         let cancelled = false
         playbackSessionRef.current++
         fallbackPendingRef.current = false
-        // A seek still being resolved belongs to the previous movie; don't let it load that one again.
-        streamRequestRef.current++
-        streamStartPendingRef.current = false
 
         const init = async () => {
-            if (hlsRef.current || isProgressiveRef.current) {
+            if (hlsRef.current || streamRef.current) {
                 // Switching away from a converted video (next/previous episode); stop its encoder.
                 void window.ipcRenderer.invoke('media:stop-streams').catch(() => undefined)
             }
-            destroyHls()
+            destroyStreams()
             // Removing src alone leaves the previous movie loaded and playing until the next one is
             // ready, and its position would be taken for the new movie's. load() empties the element.
             const video = videoRef.current
@@ -681,8 +628,6 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
                 video.removeAttribute('src')
                 video.load()
             }
-            isProgressiveRef.current = false
-            streamOffsetRef.current = 0
             setPlaybackError(null)
             setPlaybackInfo(null)
             setVideoSrc(undefined)
@@ -717,23 +662,23 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
                 setShowResumePrompt(true)
                 setIsPlaying(false)
             }
-            await beginPlayback(info, startAt, !showPrompt, () => !cancelled)
+            beginPlayback(info, startAt, !showPrompt)
         }
 
         void init()
         return () => {
             cancelled = true
         }
-    }, [movie.id, movie.file_path, disableProgress, beginPlayback, destroyHls])
+    }, [movie.id, movie.file_path, disableProgress, beginPlayback, destroyStreams])
 
     // Stop any running conversion when the player closes
     useEffect(() => {
         return () => {
             playbackSessionRef.current++
-            destroyHls()
+            destroyStreams()
             void window.ipcRenderer.invoke('media:stop-streams').catch(() => undefined)
         }
-    }, [destroyHls])
+    }, [destroyStreams])
 
     useEffect(() => {
         lastUiTimeRef.current = 0
@@ -819,7 +764,7 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
     const handleTimeUpdate = useCallback(() => {
         const video = videoRef.current
         if (!video) return
-        if (isScrubbingRef.current || streamStartPendingRef.current) return
+        if (isScrubbingRef.current) return
 
         const time = getAbsoluteTime()
         const prev = lastUiTimeRef.current
@@ -972,18 +917,14 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
 
     const handleLoadedMetadata = async () => {
         const video = videoRef.current
-        if (isProgressiveRef.current) {
-            // The element only knows the length of the stream so far; use the file's real duration.
-            if (playbackInfo?.duration) setDuration(playbackInfo.duration)
-        } else {
-            setDuration(video?.duration || 0)
-            if (video && pendingStartTimeRef.current > 0) {
-                video.currentTime = pendingStartTimeRef.current
-                pendingStartTimeRef.current = 0
-            }
+        // Infinite for a converted stream of a file whose length isn't known.
+        setDuration(video && Number.isFinite(video.duration) ? video.duration : 0)
+        if (video && pendingStartTimeRef.current > 0) {
+            video.currentTime = pendingStartTimeRef.current
+            pendingStartTimeRef.current = 0
         }
 
-        // Converted streams fire loadedmetadata on every seek restart; load track lists once per movie.
+        // Switching audio restarts a converted stream, which fires this again; load track lists once per movie.
         if (tracksLoadedForMovieRef.current === movie.id) return
         tracksLoadedForMovieRef.current = movie.id
         // Applying a preferred track can restart the stream, so results that arrive after switching
@@ -1053,7 +994,7 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
     }
 
     const toggleAudioTrack = (index: number, trackSource?: AudioTrack[]) => {
-        if (isProgressiveRef.current || hlsRef.current) {
+        if (streamRef.current || hlsRef.current) {
             // Converted streams carry a single audio track; switching restarts the stream with the new one.
             const trackList = trackSource ?? audioTracks
             const track = trackList[index]
@@ -1094,13 +1035,14 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
                 // picture as it is and convert just the audio, from the current position.
                 const position = getAbsoluteTime()
                 const play = isPlaybackIntended()
-                isProgressiveRef.current = true
                 audioStreamIndexRef.current = Number(track.id)
                 setPlaybackInfo(info => info && {
                     ...info, mode: 'transcode', copyVideo: true, hls: false,
                     reason: `Needs converting: audio codec ${track.codec ?? 'unknown'}`,
                 })
-                void startStreamAt(position, play)
+                // Applied right away: React removing src after the stream has set its own would cancel it.
+                flushSync(() => setVideoSrc(undefined))
+                startStreamAt(position, play, playbackInfo?.duration || duration)
                 return
             }
 
@@ -1195,16 +1137,16 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         setSettingsTab('main')
     }
 
-    // HLS errors are handled by hls.js (startHlsAt); this covers direct playback and progressive streams.
-    const handleVideoError = async () => {
-        const video = videoRef.current
-        const error = video?.error
-        if (!video || !error || !videoSrc) return
-        console.error('Video playback error:', error.code, error.message)
+    // HLS errors are handled by hls.js (startHlsAt); this covers direct playback and continuous streams.
+    // `streamError` is set when the stream failed before or without the element reporting it.
+    const handleVideoError = async (streamError?: unknown) => {
+        const error = videoRef.current?.error
+        if (!streamError && (!error || (!videoSrc && !streamRef.current))) return
+        console.error('Video playback error:', error?.code, error?.message, streamError ?? '')
 
         // Chromium reports a codec it can't decode (or a stream that failed) as one of these. Fall back
         // one step: direct -> copy the video, convert the audio -> re-encode everything.
-        const cantDecode = error.code === MediaError.MEDIA_ERR_DECODE || error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
+        const cantDecode = !!streamError || error?.code === MediaError.MEDIA_ERR_DECODE || error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
         const canFallBack = !!playbackInfo && (playbackInfo.mode === 'direct' || playbackInfo.copyVideo)
         if (cantDecode && canFallBack) {
             if (fallbackPendingRef.current) return
@@ -1223,7 +1165,7 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
                 const next: PlaybackInfo | null = await window.ipcRenderer.invoke('media:force-conversion', movie.file_path)
                 if (!isCurrent()) return
                 if (next) {
-                    await beginPlayback(next, position, play, isCurrent)
+                    beginPlayback(next, position, play)
                     return
                 }
             } catch (err) {
@@ -1242,6 +1184,8 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         )
     }
 
+    handleStreamErrorRef.current = (error) => void handleVideoError(error)
+
     const handleResume = () => {
         // The source was already loaded at the saved position; just start playing.
         // Record the intent too: a converted stream that restarts now (e.g. switching to the preferred
@@ -1249,10 +1193,8 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
         pendingPlayIntentRef.current = true
         setAutoPlayEnabled(true)
         if (videoRef.current && savedProgress) {
-            // Converted streams may have started at the keyframe before the saved position.
-            const resumeAt = isProgressiveRef.current ? streamOffsetRef.current : savedProgress
-            lastUiTimeRef.current = resumeAt
-            setCurrentTime(resumeAt)
+            lastUiTimeRef.current = savedProgress
+            setCurrentTime(savedProgress)
             setIsPlaying(true)
             void videoRef.current.play().catch(() => undefined)
         }
@@ -1262,8 +1204,8 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
     const handleRestart = () => {
         pendingPlayIntentRef.current = true
         setAutoPlayEnabled(true)
-        if (isProgressiveRef.current || hlsRef.current) {
-            // A converted stream was started at the saved position (hls.js would seek back to it), so start a new one.
+        if (streamRef.current || hlsRef.current) {
+            // A converted stream was started at the saved position (and would seek back to it), so start a new one.
             restartConversionAt(0, true)
         } else if (videoRef.current) {
             pendingStartTimeRef.current = 0
@@ -1784,7 +1726,7 @@ export function VideoPlayer({ movie, onClose, onNext, onPrevious, hasNext, hasPr
             )}
 
             {/* Probing the file / waiting for the first frame of a converted stream */}
-            {!videoSrc && !isHlsAttached && !playbackError && (
+            {!videoSrc && !isStreamAttached && !playbackError && (
                 <div className="absolute inset-0 flex items-center justify-center z-20 pointer-events-none">
                     <div className="animate-spin rounded-full h-16 w-16 border-t-4 border-b-4 border-primary"></div>
                 </div>

@@ -146,11 +146,6 @@ export function registerIPC() {
         return forceConversion(filePath)
     })
 
-    ipcMain.handle('media:resolve-stream-start', async (_, filePath: string, start: number) => {
-        const { resolveStreamStart } = await import('./media')
-        return resolveStreamStart(filePath, start)
-    })
-
     ipcMain.handle('media:stop-streams', async () => {
         const { stopAllStreams } = await import('./streaming')
         const { removePrivateSubtitles } = await import('./subtitles')
